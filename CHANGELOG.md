@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.07.2
+
+- Reduced rendering work outside the transformed image and improved preview handle selection in `D_ImageInImage`.
+- Accelerated pixel format conversion and bilinear sampling.
+
 ## 0.07
 
 - Added ten lighting, compositing, and grain effects.

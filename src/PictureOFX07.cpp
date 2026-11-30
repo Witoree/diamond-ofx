@@ -115,6 +115,7 @@ struct Drag {
     DragMode mode = DragMode::None;
     int corner = -1;
     PicturePoint start{};
+    PicturePoint lastPen{};
     PictureSettings settings{};
     PictureQuad quad{};
     bool edit = false;
@@ -222,6 +223,9 @@ void draw(const Canvas& canvas, const PictureSettings& settings, const PictureQu
 }
 
 bool inside(const PictureQuad& quad, PicturePoint point) {
+    if (!validPictureQuad(quad)) {
+        return false;
+    }
     double sign = 0;
     for (std::size_t i = 0; i < quad.size(); ++i) {
         const auto a = quad[i];
@@ -361,6 +365,23 @@ OfxStatus pictureInteract(const char* action, const void* handle, OfxPropertySet
         if (std::strcmp(action, kOfxInteractActionPenUp) == 0
             || std::strcmp(action, kOfxInteractActionLoseFocus) == 0) {
             const bool wasDragging = drag->mode != DragMode::None;
+            if (wasDragging && std::strcmp(action, kOfxInteractActionPenUp) == 0) {
+                try {
+                    double pen[2]{};
+                    OfxTime time = 0;
+                    Canvas canvas;
+                    if (services.properties->propGetDoubleN(inArgs, kOfxInteractPropPenPosition, 2, pen) == kOfxStatOK
+                        && (pen[0] != drag->lastPen.x || pen[1] != drag->lastPen.y)
+                        && services.properties->propGetDouble(inArgs, kOfxPropTime, 0, &time) == kOfxStatOK
+                        && readInt(parameters, overlayName, time) != 0
+                        && getCanvas(services, effect, inArgs, time, canvas)) {
+                        dragAt(canvas, *drag, parameters, time, canvas.relative({pen[0], pen[1]}));
+                    }
+                } catch (...) {
+                    finishEdit(*drag, parameters);
+                    throw;
+                }
+            }
             finishEdit(*drag, parameters);
             if (wasDragging && interact->interactRedraw) {
                 interact->interactRedraw(overlay);
@@ -382,9 +403,9 @@ OfxStatus pictureInteract(const char* action, const void* handle, OfxPropertySet
         if (!getCanvas(services, effect, inArgs, time, canvas)) {
             return kOfxStatReplyDefault;
         }
-        const auto settings = pictureSettingsAt(parameters, time);
-        const auto quad = pictureQuad(settings, canvas.aspect, canvas.sourceAspect);
         if (drawing) {
+            const auto settings = pictureSettingsAt(parameters, time);
+            const auto quad = pictureQuad(settings, canvas.aspect, canvas.sourceAspect);
             draw(canvas, settings, quad, *drag);
             return kOfxStatOK;
         }
@@ -393,6 +414,8 @@ OfxStatus pictureInteract(const char* action, const void* handle, OfxPropertySet
         const auto position = canvas.relative({pen[0], pen[1]});
         if (down) {
             finishEdit(*drag, parameters);
+            const auto settings = pictureSettingsAt(parameters, time);
+            const auto quad = pictureQuad(settings, canvas.aspect, canvas.sourceAspect);
             double closest = 11;
             for (int i = 0; i < 4; ++i) {
                 const auto distance = canvas.distance(position, quad[i]);
@@ -401,11 +424,15 @@ OfxStatus pictureInteract(const char* action, const void* handle, OfxPropertySet
                     drag->corner = i;
                 }
             }
-            if (drag->corner >= 0) {
+            const double centerDistance = canvas.distance(position, settings.center);
+            if (centerDistance < 9 && centerDistance <= closest) {
+                drag->corner = -1;
+                drag->mode = DragMode::Move;
+            } else if (drag->corner >= 0) {
                 drag->mode = settings.perspective ? DragMode::Corner : DragMode::Scale;
             } else if (canvas.distance(position, rotationHandle(canvas, quad, settings.center)) < 10) {
                 drag->mode = DragMode::Rotate;
-            } else if (inside(quad, position) || canvas.distance(position, settings.center) < 9) {
+            } else if (inside(quad, position)) {
                 drag->mode = DragMode::Move;
             } else {
                 return kOfxStatReplyDefault;
@@ -418,6 +445,7 @@ OfxStatus pictureInteract(const char* action, const void* handle, OfxPropertySet
         } else {
             dragAt(canvas, *drag, parameters, time, position);
         }
+        drag->lastPen = {pen[0], pen[1]};
         if (interact->interactRedraw) {
             interact->interactRedraw(overlay);
         }

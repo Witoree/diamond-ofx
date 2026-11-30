@@ -12,6 +12,10 @@ void renderConfiguredEffect(Kind kind, Parameters parameters, const Context& con
 
 namespace {
 
+static_assert(std::is_trivially_copyable_v<Pixel> && std::is_standard_layout_v<Pixel>
+    && sizeof(Pixel) == 4 * sizeof(float) && offsetof(Pixel, g) == sizeof(float)
+    && offsetof(Pixel, b) == 2 * sizeof(float) && offsetof(Pixel, a) == 3 * sizeof(float));
+
 Rect intersect(Rect a, Rect b) {
     return {std::max(a.x1, b.x1), std::max(a.y1, b.y1),
             std::min(a.x2, b.x2), std::min(a.y2, b.y2)};
@@ -86,75 +90,107 @@ void storeComponent(std::byte* data, int channel, float value) {
     std::memcpy(data + channel * sizeof(Sample), &sample, sizeof(Sample));
 }
 
-template <typename Sample>
-Pixel readPixel(const std::byte* data, PixelFormat format) {
-    if (format.components == 1) {
+template <typename Sample, int Components, bool StraightAlpha>
+Pixel readPixel(const std::byte* data) {
+    if constexpr (Components == 1) {
         const float alpha = loadComponent<Sample>(data, 0);
         return {alpha, alpha, alpha, alpha};
-    }
-
-    Pixel pixel{loadComponent<Sample>(data, 0), loadComponent<Sample>(data, 1),
-                loadComponent<Sample>(data, 2), 1.0f};
-    if (format.components == 4) {
-        pixel.a = loadComponent<Sample>(data, 3);
-        if (format.straightAlpha) {
-            pixel.r *= pixel.a;
-            pixel.g *= pixel.a;
-            pixel.b *= pixel.a;
+    } else {
+        Pixel pixel{loadComponent<Sample>(data, 0), loadComponent<Sample>(data, 1),
+                    loadComponent<Sample>(data, 2), 1.0f};
+        if constexpr (Components == 4) {
+            pixel.a = loadComponent<Sample>(data, 3);
+            if constexpr (StraightAlpha) {
+                pixel.r *= pixel.a;
+                pixel.g *= pixel.a;
+                pixel.b *= pixel.a;
+            }
         }
+        return pixel;
     }
-    return pixel;
 }
 
-template <typename Sample>
-void writePixel(std::byte* data, PixelFormat format, Pixel pixel) {
-    if (format.components == 1) {
+template <typename Sample, int Components, bool StraightAlpha>
+void writePixel(std::byte* data, Pixel pixel) {
+    if constexpr (Components == 1) {
         storeComponent<Sample>(data, 0, pixel.a);
-        return;
-    }
-    if (format.components == 4) {
-        if (format.straightAlpha) {
-            const float inverseAlpha = pixel.a == 0.0f ? 0.0f : 1.0f / pixel.a;
-            pixel.r *= inverseAlpha;
-            pixel.g *= inverseAlpha;
-            pixel.b *= inverseAlpha;
+    } else {
+        if constexpr (Components == 4) {
+            if constexpr (StraightAlpha) {
+                const float inverseAlpha = pixel.a == 0.0f ? 0.0f : 1.0f / pixel.a;
+                pixel.r *= inverseAlpha;
+                pixel.g *= inverseAlpha;
+                pixel.b *= inverseAlpha;
+            }
+            storeComponent<Sample>(data, 3, pixel.a);
         }
-        storeComponent<Sample>(data, 3, pixel.a);
+        storeComponent<Sample>(data, 0, pixel.r);
+        storeComponent<Sample>(data, 1, pixel.g);
+        storeComponent<Sample>(data, 2, pixel.b);
     }
-    storeComponent<Sample>(data, 0, pixel.r);
-    storeComponent<Sample>(data, 1, pixel.g);
-    storeComponent<Sample>(data, 2, pixel.b);
+}
+
+template <typename Convert>
+void withLayout(PixelFormat format, const Convert& convert) {
+    if (format.components == 1) {
+        convert(std::integral_constant<int, 1>{}, std::false_type{});
+    } else if (format.components == 3) {
+        convert(std::integral_constant<int, 3>{}, std::false_type{});
+    } else if (format.straightAlpha) {
+        convert(std::integral_constant<int, 4>{}, std::true_type{});
+    } else {
+        convert(std::integral_constant<int, 4>{}, std::false_type{});
+    }
 }
 
 template <typename Sample>
 void decode(ImageView source, PixelFormat format, Image& decoded, const Context& context) {
     const auto* data = static_cast<const std::byte*>(source.data);
-    const auto pixelBytes = static_cast<std::ptrdiff_t>(sizeof(Sample)) * format.components;
-    forEachRow(context, source.bounds.y1, source.bounds.y2, [&](int y) {
-        const auto* pixel = data + (static_cast<std::ptrdiff_t>(y) - source.bounds.y1) * source.rowBytes;
-        for (int x = source.bounds.x1; x < source.bounds.x2; ++x, pixel += pixelBytes) {
-            decoded.pixel(x, y) = readPixel<Sample>(pixel, format);
-        }
+    withLayout(format, [&](auto components, auto straightAlpha) {
+        forEachRow(context, source.bounds.y1, source.bounds.y2, [&](int y) {
+            constexpr auto pixelBytes = static_cast<std::ptrdiff_t>(sizeof(Sample)) * decltype(components)::value;
+            const auto* pixel = data + (static_cast<std::ptrdiff_t>(y) - source.bounds.y1) * source.rowBytes;
+            Pixel* row = &decoded.pixel(source.bounds.x1, y);
+            for (int x = source.bounds.x1; x < source.bounds.x2; ++x, pixel += pixelBytes, ++row) {
+                *row = readPixel<Sample, decltype(components)::value, decltype(straightAlpha)::value>(pixel);
+            }
+        });
     });
 }
 
 template <typename Sample>
 void encode(MutableImageView destination, PixelFormat format, const Context& context) {
     auto* data = static_cast<std::byte*>(destination.data);
-    const auto pixelBytes = static_cast<std::ptrdiff_t>(sizeof(Sample)) * format.components;
     const Rect window = context.output.bounds;
-    const auto xOffset = (static_cast<std::ptrdiff_t>(window.x1) - destination.bounds.x1) * pixelBytes;
-    forEachRow(context, window.y1, window.y2, [&](int y) {
-        auto* pixel = data + (static_cast<std::ptrdiff_t>(y) - destination.bounds.y1) * destination.rowBytes
-            + xOffset;
-        for (int x = window.x1; x < window.x2; ++x, pixel += pixelBytes) {
-            writePixel<Sample>(pixel, format, context.output.pixel(x, y));
-        }
+    withLayout(format, [&](auto components, auto straightAlpha) {
+        constexpr auto pixelBytes = static_cast<std::ptrdiff_t>(sizeof(Sample)) * decltype(components)::value;
+        const auto xOffset = (static_cast<std::ptrdiff_t>(window.x1) - destination.bounds.x1) * pixelBytes;
+        forEachRow(context, window.y1, window.y2, [&](int y) {
+            auto* pixel = data + (static_cast<std::ptrdiff_t>(y) - destination.bounds.y1) * destination.rowBytes
+                + xOffset;
+            const Pixel* row = &context.output.pixel(window.x1, y);
+            for (int x = window.x1; x < window.x2; ++x, pixel += pixelBytes, ++row) {
+                writePixel<Sample, decltype(components)::value, decltype(straightAlpha)::value>(pixel, *row);
+            }
+        });
     });
+}
+
+bool isPackedFloat(PixelFormat format) {
+    return format.depth == Depth::Float && format.components == 4 && !format.straightAlpha;
 }
 
 void decodeImage(ImageView source, PixelFormat format, Image& decoded, const Context& context) {
     if (empty(decoded.bounds)) {
+        return;
+    }
+    if (isPackedFloat(format)) {
+        const auto* data = static_cast<const std::byte*>(source.data);
+        const auto rowBytes = static_cast<std::size_t>(width(source.bounds)) * sizeof(Pixel);
+        forEachRow(context, source.bounds.y1, source.bounds.y2, [&](int y) {
+            const auto offset = (static_cast<std::ptrdiff_t>(y) - source.bounds.y1) * source.rowBytes;
+            std::memcpy(&decoded.pixel(source.bounds.x1, y), data + offset, rowBytes);
+        });
         return;
     }
     switch (format.depth) {
@@ -166,6 +202,18 @@ void decodeImage(ImageView source, PixelFormat format, Image& decoded, const Con
 
 void encodeImage(MutableImageView destination, PixelFormat format, const Context& context) {
     if (context.cancelled()) {
+        return;
+    }
+    if (isPackedFloat(format)) {
+        const auto window = context.output.bounds;
+        const auto rowBytes = static_cast<std::size_t>(width(window)) * sizeof(Pixel);
+        const auto xOffset = (static_cast<std::ptrdiff_t>(window.x1) - destination.bounds.x1)
+            * static_cast<std::ptrdiff_t>(sizeof(Pixel));
+        auto* data = static_cast<std::byte*>(destination.data);
+        forEachRow(context, window.y1, window.y2, [&](int y) {
+            const auto offset = (static_cast<std::ptrdiff_t>(y) - destination.bounds.y1) * destination.rowBytes;
+            std::memcpy(data + offset + xOffset, &context.output.pixel(window.x1, y), rowBytes);
+        });
         return;
     }
     switch (format.depth) {
@@ -197,9 +245,6 @@ void renderEffect(Kind kind, Parameters parameters, ImageView source, PixelForma
     }
 
     if (shake) {
-        static_assert(std::is_standard_layout_v<Pixel> && sizeof(Pixel) == 4 * sizeof(float)
-            && offsetof(Pixel, g) == sizeof(float) && offsetof(Pixel, b) == 2 * sizeof(float)
-            && offsetof(Pixel, a) == 3 * sizeof(float));
         const auto stride = [](Rect area) {
             return static_cast<std::ptrdiff_t>(width(area)) * static_cast<std::ptrdiff_t>(sizeof(Pixel));
         };

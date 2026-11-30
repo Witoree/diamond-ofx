@@ -4,7 +4,7 @@
 
 Personal project. vibe coded this with AI because I wanted camera shake for my VEGAS edits and not spend 80 USD on a certain plugin.
 
-**[Download v0.07](https://github.com/Witoree/diamond-ofx/releases/tag/v0.07)** for Windows x64. Close VEGAS and copy `Diamond.ofx.bundle` from the Win64 ZIP to `C:\Program Files\Common Files\OFX\Plugins\`. Reopen VEGAS and look under **Video FX → Diamond** or **Transitions → Diamond**. [All releases](https://github.com/Witoree/diamond-ofx/releases) · [Install guide](docs/INSTALL.md)
+**[Download v0.07.2](https://github.com/Witoree/diamond-ofx/releases/tag/v0.07.2)** for Windows x64. Close VEGAS and copy `Diamond.ofx.bundle` from the Win64 ZIP to `C:\Program Files\Common Files\OFX\Plugins\`. Reopen VEGAS and look under **Video FX → Diamond** or **Transitions → Diamond**. [All releases](https://github.com/Witoree/diamond-ofx/releases) · [Install guide](docs/INSTALL.md)
 
 `D_Rays`, `D_BlurMoCurves`, and `D_EdgeRays` use OpenCL GPU acceleration with automatic CPU fallback.
 

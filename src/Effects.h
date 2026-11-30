@@ -8,6 +8,11 @@
 #include <cstddef>
 #include <vector>
 
+#if defined(_M_X64) || defined(__x86_64__)
+#include <cstring>
+#include <xmmintrin.h>
+#endif
+
 namespace diamond::fx {
 
 struct Pixel {
@@ -49,8 +54,8 @@ public:
             return {};
         }
 
-        const int left = static_cast<int>(std::floor(x));
-        const int bottom = static_cast<int>(std::floor(y));
+        const int left = static_cast<int>(x >= 0.0 ? x : std::floor(x));
+        const int bottom = static_cast<int>(y >= 0.0 ? y : std::floor(y));
         const auto u = static_cast<float>(x - left);
         const auto v = static_cast<float>(y - bottom);
         if (left >= bounds.x1 && left < bounds.x2 - 1
@@ -93,18 +98,33 @@ private:
         return low + std::min(offset, period - offset);
     }
 
-    static Pixel bilinear(Pixel p, Pixel q, Pixel r, Pixel s, float u, float v)
+    static Pixel bilinear(const Pixel& p, const Pixel& q, const Pixel& r, const Pixel& s, float u, float v)
     {
         const float a = (1 - u) * (1 - v);
         const float b = u * (1 - v);
         const float c = (1 - u) * v;
         const float d = u * v;
+#if defined(_M_X64) || defined(__x86_64__)
+        static_assert(sizeof(Pixel) == sizeof(__m128));
+        const auto weighted = [](const Pixel& pixel, float weight) {
+            __m128 channels;
+            std::memcpy(&channels, &pixel, sizeof(channels));
+            return _mm_mul_ps(channels, _mm_set1_ps(weight));
+        };
+        const __m128 top = _mm_add_ps(weighted(p, a), weighted(q, b));
+        // Match the scalar addition order in all four channels.
+        const __m128 sum = _mm_add_ps(_mm_add_ps(top, weighted(r, c)), weighted(s, d));
+        Pixel result;
+        std::memcpy(&result, &sum, sizeof(result));
+        return result;
+#else
         return {
             p.r * a + q.r * b + r.r * c + s.r * d,
             p.g * a + q.g * b + r.g * c + s.g * d,
             p.b * a + q.b * b + r.b * c + s.b * d,
             p.a * a + q.a * b + r.a * c + s.a * d
         };
+#endif
     }
 };
 

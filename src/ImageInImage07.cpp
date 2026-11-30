@@ -85,6 +85,39 @@ float coverage(const Boundary& edge, double x, double y, double feather) {
     return t*t*(3.0f - 2.0f*t);
 }
 
+bool rowRange(const std::array<Boundary, 4>& edges, Rect frame, Rect window, double y,
+              int& first, int& last) {
+    double low = window.x1;
+    double high = window.x2;
+    for (const auto& edge : edges) {
+        const double remaining = edge.dy*y + edge.constant + edge.halfPixel;
+        if (edge.dx == 0) {
+            if (remaining <= 0) {
+                return false;
+            }
+            continue;
+        }
+        const double crossing = frame.x1 - 0.5 - remaining/edge.dx * width(frame);
+        // Keep an extra pixel on each side of the mathematical support. Coverage
+        // below still makes the final decision using the original arithmetic.
+        if (edge.dx > 0) {
+            low = std::max(low, std::floor(crossing) - 1.0);
+        } else {
+            high = std::min(high, std::ceil(crossing) + 2.0);
+        }
+    }
+    if (!(low < high)) {
+        return false;
+    }
+    first = static_cast<int>(low);
+    last = static_cast<int>(high);
+    return true;
+}
+
+int samplingTaps(double scale) {
+    return scale >= 4.0 ? 4 : scale >= 2.6 ? 3 : scale > 1.12 ? 2 : 1;
+}
+
 void add(Pixel& result, Pixel sample, float weight) {
     result.r += sample.r * weight;
     result.g += sample.g * weight;
@@ -143,6 +176,26 @@ void renderImageInImage(const Context& context, const PictureSettings& settings)
     if (columns <= 0 || rows <= 0 || sourceWidth <= 0 || sourceHeight <= 0 || settings.opacity <= 0) {
         return;
     }
+
+    const bool defaultCorners = !settings.perspective
+        || std::equal(settings.corners.begin(), settings.corners.end(), pictureDefaultCorners.begin(),
+                      [](PicturePoint a, PicturePoint b) { return a.x == b.x && a.y == b.y; });
+    if (settings.scale == 1 && settings.center.x == 0.5 && settings.center.y == 0.5
+        && settings.rotation == 0 && settings.opacity == 1 && settings.feather <= 0
+        && defaultCorners && sourceWidth == columns && sourceHeight == rows) {
+        const Rect copy{std::max(frame.x1, window.x1), std::max(frame.y1, window.y1),
+                        std::min(frame.x2, window.x2), std::min(frame.y2, window.y2)};
+        if (copy.x1 < copy.x2) {
+            forEachRow(context, copy.y1, copy.y2, [&](int y) {
+                const auto* source = context.source.data()
+                    + static_cast<std::size_t>(y-frame.y1)*sourceWidth + (copy.x1-frame.x1);
+                auto* destination = context.output.data()
+                    + static_cast<std::size_t>(y-window.y1)*width(window) + (copy.x1-window.x1);
+                std::copy_n(source, width(copy), destination);
+            });
+        }
+        return;
+    }
     const double par = std::clamp(context.pixelAspect, 0.01, 100.0);
     const auto quad = pictureQuad(settings, columns*par/rows,
                                   static_cast<double>(sourceWidth)*par/sourceHeight);
@@ -161,29 +214,80 @@ void renderImageInImage(const Context& context, const PictureSettings& settings)
     const auto density = [sourceWidth, sourceHeight](PicturePoint a, PicturePoint b) {
         return std::max(std::abs(a.x-b.x)*sourceWidth, std::abs(a.y-b.y)*sourceHeight);
     };
+    const bool affine = projection.inverse[6] == 0 && projection.inverse[7] == 0
+        && std::abs(projection.inverse[8]) >= 1.0e-12;
+    int fixedTaps = settings.quality == 0 ? 1 : 0;
+    std::array<std::array<PicturePoint, 16>, 4> affineOffsets{};
+    if (affine) {
+        const auto& matrix = projection.inverse;
+        const double scale = std::max({std::abs(matrix[0]/matrix[8]/columns)*sourceWidth,
+                                       std::abs(matrix[3]/matrix[8]/columns)*sourceHeight,
+                                       std::abs(matrix[1]/matrix[8]/rows)*sourceWidth,
+                                       std::abs(matrix[4]/matrix[8]/rows)*sourceHeight});
+        // Threshold-adjacent transforms retain the per-pixel decision, including
+        // its rounding, so adaptive sampling keeps the same number of taps.
+        const double tolerance = 1.0e-6 * std::max(1.0, scale);
+        if (settings.quality != 0 && std::abs(scale - 1.12) > tolerance
+            && std::abs(scale - 2.6) > tolerance && std::abs(scale - 4.0) > tolerance) {
+            fixedTaps = samplingTaps(scale);
+        }
+        for (int taps = 2; taps <= 4; ++taps) {
+            for (int ty = 0; ty < taps; ++ty) {
+                const double dy = ((ty+0.5)/taps - 0.5) / rows;
+                for (int tx = 0; tx < taps; ++tx) {
+                    const double dx = ((tx+0.5)/taps - 0.5) / columns;
+                    affineOffsets[taps-1][ty*taps+tx] = {
+                        (matrix[0]*dx + matrix[1]*dy) / matrix[8],
+                        (matrix[3]*dx + matrix[4]*dy) / matrix[8]};
+                }
+            }
+        }
+    }
+    std::vector<double> columnCoordinates(static_cast<std::size_t>(width(window)));
+    for (int x = window.x1; x < window.x2; ++x) {
+        columnCoordinates[static_cast<std::size_t>(x-window.x1)]
+            = (static_cast<double>(x) - frame.x1 + 0.5) / columns;
+    }
     forEachRow(context, window.y1, window.y2, [&](int y) {
         const double v = (static_cast<double>(y) - frame.y1 + 0.5) / rows;
-        for (int x = window.x1; x < window.x2; ++x) {
-            const double u = (static_cast<double>(x) - frame.x1 + 0.5) / columns;
+        int first, last;
+        if (!rowRange(edges, frame, window, v, first, last)) {
+            return;
+        }
+        for (int x = first; x < last; ++x) {
+            const double u = columnCoordinates[static_cast<std::size_t>(x-window.x1)];
             const float alpha = std::min({coverage(edges[0], u, v, feather), coverage(edges[1], u, v, feather),
                                           coverage(edges[2], u, v, feather), coverage(edges[3], u, v, feather)}) * opacity;
             if (alpha <= 0) {
                 continue;
             }
             const auto center = projection.sourcePoint(u, v);
-            int taps = 1;
-            if (settings.quality != 0) {
+            int taps = fixedTaps;
+            if (taps == 0) {
                 const double scale = std::max(density(center, projection.sourcePoint(u+1/columns, v)),
                                               density(center, projection.sourcePoint(u, v+1/rows)));
-                taps = scale >= 4.0 ? 4 : scale >= 2.6 ? 3 : scale > 1.12 ? 2 : 1;
+                taps = samplingTaps(scale);
             }
             Pixel result{};
             const float weight = alpha / static_cast<float>(taps*taps);
+            if (taps == 1) {
+                add(result, sample(center), weight);
+                context.output.pixel(x, y) = result;
+                continue;
+            }
+            if (affine) {
+                for (int tap = 0; tap < taps*taps; ++tap) {
+                    const auto offset = affineOffsets[taps-1][tap];
+                    add(result, sample({center.x + offset.x, center.y + offset.y}), weight);
+                }
+                context.output.pixel(x, y) = result;
+                continue;
+            }
             for (int ty = 0; ty < taps; ++ty) {
                 const double sampleY = v + ((ty+0.5)/taps - 0.5) / rows;
                 for (int tx = 0; tx < taps; ++tx) {
                     const double sampleX = u + ((tx+0.5)/taps - 0.5) / columns;
-                    add(result, sample(taps == 1 ? center : projection.sourcePoint(sampleX, sampleY)), weight);
+                    add(result, sample(projection.sourcePoint(sampleX, sampleY)), weight);
                 }
             }
             context.output.pixel(x, y) = result;
