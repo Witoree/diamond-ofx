@@ -95,6 +95,7 @@ constexpr const char* normalsName = "Normals";
 
 std::atomic<OfxHost*> host{nullptr};
 std::mutex suiteLoad;
+std::atomic<unsigned> livePlugins{0};
 const OfxPropertySuiteV1* props = nullptr;
 const OfxImageEffectSuiteV1* effects = nullptr;
 const OfxParameterSuiteV1* params = nullptr;
@@ -675,12 +676,14 @@ OfxStatus mainEntry(const char* action, const void* handle, OfxPropertySetHandle
 {
     try {
         if (is(action, kOfxActionLoad)) {
-            return load();
+            const auto status = load();
+            if (status == kOfxStatOK) ++livePlugins;
+            return status;
         }
         if (is(action, kOfxActionUnload)) {
-            if constexpr (kind == Kind::Rays || kind == Kind::BlurMoCurves || kind == Kind::EdgeRays) {
-                diamond::fx::releaseGpu05();
-            }
+            // Any filter can now own the last GPU job. In-flight jobs keep their
+            // shared runtime alive until their blocking readback has completed.
+            if (--livePlugins == 0) diamond::fx::releaseGpu05();
             // The same binary and suites may still be used by another Diamond effect.
             return kOfxStatOK;
         }

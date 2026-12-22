@@ -142,9 +142,13 @@ void renderEdgeRays(const Context& context, const EdgeRaysSettings& settings) {
         return;
     }
     const auto bounds = intersect(context.frame, context.source.bounds);
-    Image contours(bounds);
     const double dy = std::max(0.5, settings.edgeSize * height(context.frame) / 1080.0);
     const double dx = std::max(0.5, dy / context.pixelAspect);
+    RaysSettings raysSettings{settings.centerX, settings.centerY, settings.length, settings.brightness,
+        settings.threshold, settings.softness, settings.decay, settings.red, settings.green, settings.blue,
+        settings.samples, settings.raysOnly};
+    if (renderRaysGpu(context, raysSettings, dx, dy, settings.blend == 1) || context.cancelled()) return;
+    Image contours(bounds);
     forEachRow(context, bounds.y1, bounds.y2, [&](int y) {
         for (int x = bounds.x1; x < bounds.x2; ++x) {
             const float edge = edgeSignal(context, x, y, dx, dy);
@@ -155,9 +159,8 @@ void renderEdgeRays(const Context& context, const EdgeRaysSettings& settings) {
         return;
     }
     Image rays(context.output.bounds);
-    renderRays(withImages(context, contours, rays), {settings.centerX, settings.centerY, settings.length,
-        settings.brightness, settings.threshold, settings.softness, settings.decay, settings.red,
-        settings.green, settings.blue, settings.samples, true});
+    raysSettings.raysOnly = true;
+    renderRays(withImages(context, contours, rays), raysSettings);
     drawLight(context, rays, nullptr, 1, 0, settings.raysOnly, settings.blend == 1);
 }
 

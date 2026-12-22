@@ -6,7 +6,13 @@ Personal project. vibe coded this with AI because I wanted camera shake for my V
 
 **[Download v0.07.2](https://github.com/Witoree/diamond-ofx/releases/tag/v0.07.2)** for Windows x64. Close VEGAS and copy `Diamond.ofx.bundle` from the Win64 ZIP to `C:\Program Files\Common Files\OFX\Plugins\`. Reopen VEGAS and look under **Video FX → Diamond** or **Transitions → Diamond**. [All releases](https://github.com/Witoree/diamond-ofx/releases) · [Install guide](docs/INSTALL.md)
 
-`D_Rays`, `D_BlurMoCurves`, and `D_EdgeRays` use OpenCL GPU acceleration with automatic CPU fallback.
+## What's in v0.08
+
+Diamond can now use OpenCL for 17 effects and transitions. That includes motion-blurred camera shake, directional blur, rack defocus, glare, rays and the bloom used by eight effects and transitions. The 52 existing plug-in IDs and controls are unchanged.
+
+Diamond prefers a dedicated GPU. Small jobs, unsupported inputs and systems without a working OpenCL driver use the CPU. The first frame may take longer while the driver compiles a kernel.
+
+[GPU coverage and benchmarks](docs/GPU.md) · [Roadmap](docs/ROADMAP.md) · [Build from source](docs/BUILD.md)
 
 ## Effects
 

@@ -1,4 +1,5 @@
 #include "Effects.h"
+#include "GlowGpu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -305,6 +306,8 @@ void renderGlow(const Context& context, const GlowSettings& settings)
         return;
     }
 
+    if (glowGpu(context, area, radiusX, radiusY, extraX, extraY, settings, tint, spread)
+        || context.cancelled()) return;
     std::vector<Pixel> light(offset(0, height, width));
     const float threshold = static_cast<float>(settings.threshold);
     const float knee = static_cast<float>(std::max(0.0, settings.knee));

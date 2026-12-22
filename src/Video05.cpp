@@ -1,4 +1,5 @@
 #include "Video05.h"
+#include "Gpu05.h"
 
 #include <array>
 #include <cstdint>
@@ -296,6 +297,27 @@ void renderBlur(const Context& context, const BlurSettings05& settings) {
         });
 }
 
+namespace {
+struct DirectionalTap { float x, y, weight; };
+struct DirectionalParams { int count, edge; float amount; };
+constexpr char kDirectional[] = R"CLC(
+typedef struct { float x, y, weight; } Tap;
+typedef struct { int count, edge; float amount; } Params;
+__kernel void directional(__global const float4* input, __global float4* output, GpuImageInfo image,
+                          __global const Params* p, __global const Tap* taps) {
+    int x = image.outX + (int)get_global_id(0), y = image.outY + (int)get_global_id(1);
+    float4 blur = 0;
+    for (int i = 0; i < p->count; ++i) {
+        Tap t = taps[i];
+        blur += t.weight * diamond_sample(input, image, x + t.x, y + t.y, p->edge);
+    }
+    float4 base = diamond_read(input, image, x, y);
+    output[get_global_id(1)*image.outWidth + get_global_id(0)] =
+        p->amount == 1.0f ? blur : base + (blur - base) * p->amount;
+}
+)CLC";
+}
+
 void renderBlurDirectional(const Context& context, const DirectionalBlurSettings& settings) {
     const auto weight = unit(settings.mix);
     const double length = height(context.frame) * 0.01 * bounded(settings.length, 0, 35);
@@ -319,6 +341,15 @@ void renderBlurDirectional(const Context& context, const DirectionalBlurSettings
     }
     for (int i = 0; i < count; ++i) {
         taps[i].weight /= total;
+    }
+    if (gpuWorthwhile(context)) {
+        std::array<DirectionalTap, 96> offsets{};
+        for (int i = 0; i < count; ++i) {
+            offsets[i] = {static_cast<float>(taps[i].x), static_cast<float>(taps[i].y), taps[i].weight};
+        }
+        const DirectionalParams p{count, static_cast<int>(settings.edge), weight};
+        if (runGpu05(context, kDirectional, "directional", &p, sizeof(p),
+                     offsets.data(), count * sizeof(DirectionalTap)) || context.cancelled()) return;
     }
     renderPixels(context, [&](int x, int y, Pixel source) {
         Pixel blurred{};
