@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.08
+
+- Added GPU rendering stages to 14 more effects and transitions. The [GPU guide](docs/GPU.md) lists all 17 accelerated plug-ins and identifies the remaining CPU stages.
+- Moved the highlight mask for Rays and the contour extraction and final composite for Edge Rays to the GPU.
+- Reused device memory between passes of a render and skipped the extra input copy for tightly packed premultiplied RGBA float frames.
+- Prevented invalid straight RGB values at extremely small alpha. Added GPU job counts, CPU comparisons, tile and negative-stride checks to the OpenFX test host.
+- Recovered the [November roadmap](docs/ROADMAP.md) and added a checklist for testing in video editors.
+
 ## 0.07.2
 
 - Reduced rendering work outside the transformed image and improved preview handle selection in `D_ImageInImage`.

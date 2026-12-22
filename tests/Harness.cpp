@@ -353,6 +353,7 @@ constexpr Layout layouts[] = {
 };
 
 struct Frame {
+    static inline bool bottomUp = false;
     int width = 0;
     int height = 0;
     const Depth* depth = nullptr;
@@ -422,8 +423,10 @@ OfxStatus clipGetImage(OfxImageClipHandle handle, OfxTime, const OfxRectD*, OfxP
     }
     const Frame& frame = *clip->frame;
     auto* set = new PropertySet;
-    set->pointer(kOfxImagePropData, const_cast<unsigned char*>(frame.bytes.data()));
-    set->integer(kOfxImagePropRowBytes, frame.rowBytes());
+    auto* data = const_cast<unsigned char*>(frame.bytes.data());
+    if (Frame::bottomUp) data += static_cast<std::size_t>(frame.height-1) * frame.rowBytes();
+    set->pointer(kOfxImagePropData, data);
+    set->integer(kOfxImagePropRowBytes, Frame::bottomUp ? -frame.rowBytes() : frame.rowBytes());
     const int bounds[] = {0, 0, frame.width, frame.height};
     for (int i = 0; i < 4; ++i) {
         set->integer(kOfxImagePropBounds, bounds[i], i);
@@ -655,6 +658,8 @@ void configure(ParamSet& params, bool varied)
 
 struct Options {
     std::string plugin;
+    bool checkGpu = false;
+    bool tile = false;
     int width = 640;
     int height = 360;
     int repeat = 1;
@@ -665,6 +670,50 @@ struct Options {
     std::string comparePath;
     std::string picturePath;
 };
+
+using JobCounter = unsigned long long (*)();
+JobCounter gpuJobs = nullptr;
+
+double channel(const unsigned char* data, int bytes) {
+    if (bytes == 1) return *data / 255.0;
+    if (bytes == 2) {
+        std::uint16_t sample;
+        std::memcpy(&sample, data, sizeof(sample));
+        return sample / 65535.0;
+    }
+    float sample;
+    std::memcpy(&sample, data, sizeof(sample));
+    return sample;
+}
+
+// Straight RGB is undefined at zero alpha. Compare visible premultiplied
+// values plus alpha itself, without clipping HDR float samples.
+bool comparePixels(const Frame& cpu, const Frame& gpu, const std::string& name, const std::string& scenario) {
+    const int bytes = gpu.depth->bytes, channels = gpu.layout->channels;
+    const auto stride = bytes * channels;
+    double peak = 0, sum = 0;
+    for (std::size_t i = 0; i < gpu.bytes.size(); i += stride) {
+        const auto* a = cpu.bytes.data() + i;
+        const auto* b = gpu.bytes.data() + i;
+        const double alphaA = gpu.layout->straight ? channel(a + 3*bytes, bytes) : 1.0;
+        const double alphaB = gpu.layout->straight ? channel(b + 3*bytes, bytes) : 1.0;
+        for (int c = 0; c < channels; ++c) {
+            const double diff = std::abs(channel(a+c*bytes, bytes) * (c < 3 ? alphaA : 1.0)
+                                        - channel(b+c*bytes, bytes) * (c < 3 ? alphaB : 1.0));
+            if (!std::isfinite(diff)) {
+                std::printf("%s %s: nonfinite output\n", name.c_str(), scenario.c_str());
+                return false;
+            }
+            peak = std::max(peak, diff);
+            sum += diff;
+        }
+    }
+    const double mean = sum / static_cast<double>(gpu.bytes.size() / bytes);
+    const bool pass = peak <= (bytes == 1 ? 2.01/255 : 0.001) && mean <= 0.00005;
+    std::printf("%s %s: GPU %s, max %.6g, mean %.6g\n", name.c_str(), scenario.c_str(),
+                pass ? "OK" : "MISMATCH", peak, mean);
+    return pass;
+}
 
 struct Result {
     std::string effect;
@@ -716,7 +765,8 @@ bool runEffect(OfxPlugin& plugin, const Options& options, std::vector<Result>& r
     }
     const Value* label = effect.properties.find(kOfxPropLabel);
     const std::string name = label ? label->text : plugin.pluginIdentifier;
-    if (!options.only.empty() && name.find(options.only) == std::string::npos) {
+    const bool exact = options.checkGpu || options.only.find(',') != std::string::npos;
+    if (!options.only.empty() && (exact ? !listed(options.only, name.c_str()) : name.find(options.only) == std::string::npos)) {
         return true;
     }
     const Value* context = effect.properties.find(kOfxImageEffectPropSupportedContexts);
@@ -758,11 +808,20 @@ bool runEffect(OfxPlugin& plugin, const Options& options, std::vector<Result>& r
             }
 
             for (const bool varied : {false, true}) {
+                // Both defaults collapse to a single sample. Only the animated
+                // case is expected to launch a shutter kernel.
+                if (options.checkGpu && !varied && (name == "D_Shake" || name == "D_BlurMoCurves")) continue;
                 configure(effect.params, varied);
                 Result result{name, std::string(depth.name) + '/' + layout.name + '/' + (varied ? "varied" : "defaults"),
                               "", 0.0};
                 PropertySet arguments, reply;
                 renderArguments(arguments, options.width, options.height);
+                if (options.tile) {
+                    const int window[]{options.width / 5, options.height / 7,
+                                       options.width - options.width / 6, options.height - options.height / 8};
+                    for (int i = 0; i < 4; ++i) arguments.integer(kOfxImageEffectPropRenderWindow, window[i], i);
+                    result.scenario += "/tile";
+                }
                 plugin.mainEntry(kOfxImageEffectActionGetClipPreferences, handle, nullptr, asHandle(&reply));
                 plugin.mainEntry(kOfxImageEffectActionGetRegionsOfInterest, handle, asHandle(&arguments), asHandle(&reply));
                 if (plugin.mainEntry(kOfxImageEffectActionIsIdentity, handle, asHandle(&arguments), asHandle(&reply))
@@ -774,13 +833,41 @@ bool runEffect(OfxPlugin& plugin, const Options& options, std::vector<Result>& r
 
                 double best = 0.0;
                 OfxStatus status = kOfxStatOK;
+                Frame reference;
+                if (options.checkGpu) {
+                    output.allocate(options.width, options.height, depth, layout);
+                    abortCalls = 0;
+                    if (!SetEnvironmentVariableA("DIAMOND_GPU", "off")) return false;
+                    const auto before = gpuJobs();
+                    status = plugin.mainEntry(kOfxImageEffectActionRender, handle, asHandle(&arguments), nullptr);
+                    if (gpuJobs() != before || !SetEnvironmentVariableA("DIAMOND_GPU", "force")) return false;
+                    reference = std::move(output);
+                }
                 for (int run = 0; run < options.repeat && status == kOfxStatOK; ++run) {
                     output.allocate(options.width, options.height, depth, layout);
                     abortCalls = 0;
+                    const auto jobs = gpuJobs ? gpuJobs() : 0;
                     const auto start = std::chrono::steady_clock::now();
                     status = plugin.mainEntry(kOfxImageEffectActionRender, handle, asHandle(&arguments), nullptr);
                     const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
                     best = run == 0 ? elapsed.count() : std::min(best, elapsed.count());
+                    if (options.checkGpu && gpuJobs() == jobs) {
+                        std::printf("%s %s: no completed GPU job\n", name.c_str(), result.scenario.c_str());
+                        succeeded = false;
+                    }
+                }
+                if (options.checkGpu && status == kOfxStatOK) {
+                    succeeded = comparePixels(reference, output, name, result.scenario) && succeeded;
+                }
+                if (status == kOfxStatOK && depth.bytes == 4 && cancelAfter < 0) {
+                    for (std::size_t i = 0; i < output.bytes.size(); i += 4) {
+                        if (!std::isfinite(channel(output.bytes.data() + i, 4))) {
+                            std::printf("%s %s: nonfinite sample at byte %zu\n", name.c_str(),
+                                        result.scenario.c_str(), i);
+                            succeeded = false;
+                            break;
+                        }
+                    }
                 }
                 if (status != kOfxStatOK) {
                     std::printf("%s %s: render returned %d\n", name.c_str(), result.scenario.c_str(), status);
@@ -898,6 +985,12 @@ bool parse(int count, char** arguments, Options& options)
             }
             options.width = std::atoi(size.substr(0, separator).c_str());
             options.height = std::atoi(size.substr(separator + 1).c_str());
+        } else if (argument == "--check-gpu") {
+            options.checkGpu = true;
+        } else if (argument == "--tile") {
+            options.tile = true;
+        } else if (argument == "--bottom-up") {
+            Frame::bottomUp = true;
         } else if (argument == "--repeat") {
             options.repeat = std::max(1, std::atoi(next().c_str()));
         } else if (argument == "--depths") {
@@ -920,7 +1013,11 @@ bool parse(int count, char** arguments, Options& options)
             return false;
         }
     }
-    return !options.plugin.empty() && options.width > 0 && options.height > 0;
+    if (options.checkGpu && options.only.empty()) {
+        options.only = "D_Shake,D_BlurMoCurves,D_Rays,D_EdgeRays,D_BlurDirectional,D_DissolveShake,D_SwishPan,D_Glow,D_GlowEdges,D_GlowAura,"
+                       "D_GlowDarks,D_GlowNoise,D_UltraGlow,D_DissolveGlow,D_FilmEffect,D_Glare,D_RackDefocus";
+    }
+    return !options.plugin.empty() && options.width > 0 && options.height > 0 && !(options.checkGpu && cancelAfter >= 0);
 }
 
 } // namespace
@@ -932,7 +1029,7 @@ int main(int count, char** arguments)
         std::printf("Usage: Harness <Diamond.ofx> [--size 640x360] [--repeat 1] [--depths byte,short,float]\n"
                     "               [--layouts rgba-premult,rgba-straight,rgb] [--only D_Glow]\n"
                     "               [--write results.tsv] [--compare results.tsv] [--pictures folder]\n"
-                    "               [--cancel-after polls]\n");
+                    "               [--tile] [--bottom-up] [--cancel-after polls | --check-gpu]\n");
         return 2;
     }
     actionThread = GetCurrentThreadId();
@@ -946,6 +1043,12 @@ int main(int count, char** arguments)
     using PluginFunction = OfxPlugin* (*)(int);
     const auto pluginCount = reinterpret_cast<CountFunction>(
         reinterpret_cast<void*>(GetProcAddress(library, "OfxGetNumberOfPlugins")));
+    gpuJobs = reinterpret_cast<JobCounter>(reinterpret_cast<void*>(GetProcAddress(library, "DiamondGpuJobCount")));
+    if (options.checkGpu && !gpuJobs) {
+        std::puts("This build cannot report completed GPU jobs");
+        FreeLibrary(library);
+        return 2;
+    }
     const auto pluginAt = reinterpret_cast<PluginFunction>(
         reinterpret_cast<void*>(GetProcAddress(library, "OfxGetPlugin")));
     if (!pluginCount || !pluginAt) {
@@ -986,6 +1089,7 @@ int main(int count, char** arguments)
     for (OfxPlugin* plugin : loaded) {
         plugin->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     }
+    if (gpuJobs) std::printf("%llu completed GPU jobs\n", gpuJobs());
     FreeLibrary(library);
 
     const int status = report(results, options);

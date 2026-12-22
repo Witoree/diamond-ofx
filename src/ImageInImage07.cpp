@@ -187,11 +187,11 @@ void renderImageInImage(const Context& context, const PictureSettings& settings)
                         std::min(frame.x2, window.x2), std::min(frame.y2, window.y2)};
         if (copy.x1 < copy.x2) {
             forEachRow(context, copy.y1, copy.y2, [&](int y) {
-                const auto* source = context.source.data()
-                    + static_cast<std::size_t>(y-frame.y1)*sourceWidth + (copy.x1-frame.x1);
+                const auto* source = context.source.bytes()
+                    + (static_cast<std::size_t>(y-frame.y1)*sourceWidth + (copy.x1-frame.x1))*sizeof(Pixel);
                 auto* destination = context.output.data()
                     + static_cast<std::size_t>(y-window.y1)*width(window) + (copy.x1-window.x1);
-                std::copy_n(source, width(copy), destination);
+                std::memcpy(destination, source, static_cast<std::size_t>(width(copy))*sizeof(Pixel));
             });
         }
         return;

@@ -1,4 +1,5 @@
 #include "Effects.h"
+#include "DefocusGpu.h"
 
 #include <array>
 #include <utility>
@@ -136,6 +137,33 @@ std::vector<Span> makeSpans(const Aperture& aperture) {
         span.weight /= area;
     }
     return spans;
+}
+
+bool defocusGpu(const Context& context, int w, int h, Aperture aperture, Highlights highlights,
+                float mix, Edge edge) {
+    const Rect src = context.source.bounds;
+    const Rect dst = context.output.bounds;
+    if (!gpuWorthwhile(context) || dst.x1 < src.x1 || dst.y1 < src.y1 ||
+        dst.x2 > src.x2 || dst.y2 > src.y2 || width(src) > 32768 || height(src) > 32768) return false;
+    const auto pixels = static_cast<std::size_t>(w) * h;
+    if (pixels > 40u*1024u*1024u) return false;
+    aperture.xRadius *= static_cast<double>(w) / width(src);
+    aperture.yRadius *= static_cast<double>(h) / height(src);
+    const auto spans = makeSpans(aperture);
+    std::vector<IrisSpan> rows;
+    for (const auto& span : spans) {
+        if (span.right - span.left > 64) return false;
+        rows.push_back({span.y, span.left, span.right, float(span.leftFraction),
+                        float(span.rightFraction), float(span.weight)});
+    }
+    if (rows.empty()) return false;
+    const IrisParams p{w, h, static_cast<int>(rows.size()), static_cast<int>(edge),
+                       highlights.threshold, highlights.knee, highlights.boost, mix};
+    const GpuPass passes[] = {{"reduce_iris", w, h}, {"prefix_iris", (w+63)/64, h},
+                              {"convolve_iris", w+2, h+2}, {"resolve_iris", width(dst), height(dst)}};
+    const auto bytes = (2*pixels + static_cast<std::size_t>(w+2)*(h+2)) * sizeof(Pixel);
+    return runGpuPasses(context, kIris, passes, std::size(passes), bytes, &p, sizeof(p),
+                        rows.data(), rows.size()*sizeof(IrisSpan));
 }
 
 struct Sum {
@@ -395,6 +423,8 @@ void renderRackDefocus(const Context& context, const DefocusSettings& settings) 
     const double budget = 2 * std::sqrt(std::clamp(settings.samples, 12, 192));
     const int workWidth = workingSize(columns, aperture.xRadius, budget);
     const int workHeight = workingSize(rows, aperture.yRadius, budget);
+    if (defocusGpu(context, workWidth, workHeight, aperture, highlights, mix, settings.edge)
+        || context.cancelled()) return;
     if (workWidth == columns && workHeight == rows) {
         convolve(context, context.source, context.output, aperture, highlights, settings.edge);
         if (mix < 1 && !context.cancelled()) {

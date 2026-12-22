@@ -1,4 +1,5 @@
 #include "EffectsHost.h"
+#include "Gpu05.h"
 
 #include <cstdint>
 #include <cstddef>
@@ -117,7 +118,10 @@ void writePixel(std::byte* data, Pixel pixel) {
     } else {
         if constexpr (Components == 4) {
             if constexpr (StraightAlpha) {
-                const float inverseAlpha = pixel.a == 0.0f ? 0.0f : 1.0f / pixel.a;
+                // Faint residual light may have subnormal coverage. Its
+                // reciprocal would turn black RGB into NaNs on export.
+                const float inverseAlpha = std::abs(pixel.a) < std::numeric_limits<float>::min()
+                    ? 0.0f : 1.0f / pixel.a;
                 pixel.r *= inverseAlpha;
                 pixel.g *= inverseAlpha;
                 pixel.b *= inverseAlpha;
@@ -180,8 +184,17 @@ bool isPackedFloat(PixelFormat format) {
     return format.depth == Depth::Float && format.components == 4 && !format.straightAlpha;
 }
 
+Image inputImage(ImageView source, PixelFormat format) {
+    const Rect area = checkedSourceBounds(source, format);
+    if (!empty(area) && isPackedFloat(format) &&
+        source.rowBytes == static_cast<std::ptrdiff_t>(width(area)) * static_cast<std::ptrdiff_t>(sizeof(Pixel))) {
+        return Image::borrow(area, source.data);
+    }
+    return Image(area);
+}
+
 void decodeImage(ImageView source, PixelFormat format, Image& decoded, const Context& context) {
-    if (empty(decoded.bounds)) {
+    if (empty(decoded.bounds) || decoded.borrowed()) {
         return;
     }
     if (isPackedFloat(format)) {
@@ -225,6 +238,24 @@ void encodeImage(MutableImageView destination, PixelFormat format, const Context
 
 } // namespace
 
+bool tryShakeGpu(ImageView source, MutableImageView destination, Rect frame, Rect window,
+                 Depth depth, int components, bool straightAlpha, const ExposureGpuSample* samples,
+                 int count, Edge edge, bool (*abort)(void*), void* abortContext) {
+    try {
+        const PixelFormat format{depth, components, straightAlpha};
+        validateView(destination.bounds, destination.rowBytes, format);
+        Image decoded = inputImage(source, format);
+        Image output(window);
+        const Context context{decoded, output, frame, 1, 0, 0, abort, abortContext};
+        decodeImage(source, format, decoded, context);
+        if (context.cancelled() || !runExposureGpu(context, samples, count, edge)) return false;
+        encodeImage(destination, format, context);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
 void renderEffect(Kind kind, Parameters parameters, ImageView source, PixelFormat inputFormat,
                   MutableImageView destination, PixelFormat outputFormat, Rect frame, Rect window,
                   double pixelAspect, double timeFrames, double fps, bool (*abort)(void*),
@@ -234,7 +265,7 @@ void renderEffect(Kind kind, Parameters parameters, ImageView source, PixelForma
         return;
     }
     validateView(destination.bounds, destination.rowBytes, outputFormat);
-    Image decoded(checkedSourceBounds(source, inputFormat));
+    Image decoded = inputImage(source, inputFormat);
     Image output(window);
     Cancellation cancellation(abort, abortContext);
     const Context context{decoded, output, frame, pixelAspect, timeFrames, fps,
@@ -248,7 +279,7 @@ void renderEffect(Kind kind, Parameters parameters, ImageView source, PixelForma
         const auto stride = [](Rect area) {
             return static_cast<std::ptrdiff_t>(width(area)) * static_cast<std::ptrdiff_t>(sizeof(Pixel));
         };
-        diamond::renderShake({decoded.data(), stride(decoded.bounds), decoded.bounds},
+        diamond::renderShake({decoded.bytes(), stride(decoded.bounds), decoded.bounds},
             {output.data(), stride(output.bounds), output.bounds}, frame, window, Depth::Float, 4,
             timeFrames / fps, 1.0 / fps, pixelAspect, false, *shake, Cancellation::poll, &cancellation);
     } else {
@@ -276,7 +307,7 @@ void renderTransitionEffect(TransitionKind kind, const TransitionSettings& setti
     }
     validateView(destination.bounds, destination.rowBytes, outputFormat);
     progress = std::isfinite(progress) ? std::clamp(progress, 0.0, 1.0) : 0.0;
-    Image outgoing(progress < 1.0 ? checkedSourceBounds(from, fromFormat) : Rect{});
+    Image outgoing = progress < 1.0 ? inputImage(from, fromFormat) : Image{};
     Image output(window);
     Cancellation cancellation(abort, abortContext);
     const Context context{outgoing, output, frame, pixelAspect, timeFrames, fps,
@@ -285,7 +316,7 @@ void renderTransitionEffect(TransitionKind kind, const TransitionSettings& setti
     if (context.cancelled()) {
         return;
     }
-    Image incoming(progress > 0.0 ? checkedSourceBounds(to, toFormat) : Rect{});
+    Image incoming = progress > 0.0 ? inputImage(to, toFormat) : Image{};
     decodeImage(to, toFormat, incoming, context);
     if (context.cancelled()) {
         return;

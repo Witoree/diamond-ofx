@@ -150,10 +150,6 @@ void renderSingle(const Context& context, const Affine& inverse, Edge edge) {
     });
 }
 
-struct ExposureGpuSample {
-    float xx, xy, tx, yx, yy, ty, weight;
-};
-
 struct ExposureGpuSettings {
     int count, edge;
 };
@@ -181,9 +177,7 @@ __kernel void diamond_exposure(__global const float4* source, __global float4* o
 )CLC";
 
 bool renderExposureOnGpu(const Context& context, const Exposure& exposure, Edge edge) {
-    const std::size_t pixels = static_cast<std::size_t>(width(context.output.bounds))
-        * height(context.output.bounds);
-    if (pixels < 256 * 256 || pixels * exposure.count < 4'000'000) {
+    if (!gpuWorthwhile(context, std::max(65536, (3'999'999 / exposure.count) + 1))) {
         return false;
     }
 
@@ -202,12 +196,16 @@ bool renderExposureOnGpu(const Context& context, const Exposure& exposure, Edge 
         steps[i] = {static_cast<float>(t.xx), static_cast<float>(t.xy), static_cast<float>(t.tx),
                     static_cast<float>(t.yx), static_cast<float>(t.yy), static_cast<float>(t.ty), sample.weight};
     }
-    const ExposureGpuSettings settings{exposure.count, static_cast<int>(edge)};
-    return runGpu05(context, kExposureGpuCode, "diamond_exposure", &settings, sizeof(settings),
-                    steps.data(), exposure.count * sizeof(steps[0]));
+    return runExposureGpu(context, steps.data(), exposure.count, edge);
 }
 
 } // namespace
+
+bool runExposureGpu(const Context& context, const ExposureGpuSample* samples, int count, Edge edge) {
+    const ExposureGpuSettings settings{count, static_cast<int>(edge)};
+    return runGpu05(context, kExposureGpuCode, "diamond_exposure", &settings, sizeof(settings),
+                    samples, count * sizeof(*samples));
+}
 
 void renderBlurMoCurves(const Context& context, const BlurSettings& settings) {
     if (context.cancelled()) {

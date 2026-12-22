@@ -1,14 +1,17 @@
-Diamond OFX is my personal project. I’m studying Game Design, and I started this because I wanted a camera shake effect for my VEGAS edits. I vibe coded it with AI and put the source up here in case anyone wants to see how it works or mess with it.
+# Diamond OFX v0.08 for Windows x64
 
-There are 11 effects in v0.03. The five new ones are `D_UltraZap`, `D_PixelSort`, `D_RackDefocus`, `D_LightLeak`, and `D_FilmEffect`. The six effects from v0.02 are still there with the same IDs and controls.
+This build keeps the existing 48 filters and four transitions. It adds OpenCL rendering to 14 more plug-ins and moves the highlight and edge masks for Rays and Edge Rays onto the GPU. The driver compiles kernels on first use. Previewing an effect a second time gives a better sense of steady performance.
 
-## Install
+## Install or roll back
 
-1. Download `Diamond-0.03-Win64.zip` under **Assets** and extract it.
-2. Close VEGAS. If you already have Diamond installed, move the old `Diamond.ofx.bundle` out of the plug-in folder.
-3. Copy the new `Diamond.ofx.bundle` folder to `C:\Program Files\Common Files\OFX\Plugins\`.
-4. Reopen VEGAS and look under **Video FX → Diamond**.
+1. Close VEGAS and any other OpenFX hosts.
+2. Move any previous `Diamond.ofx.bundle` outside the OFX plug-in directory, including copies inside versioned folders.
+3. Extract the ZIP. Copy the entire `Diamond.ofx.bundle` to `C:\Program Files\Common Files\OFX\Plugins\`.
+4. Reopen VEGAS and look under **Video FX → Diamond** or **Transitions → Diamond**.
+5. To roll back, close the editor and replace this bundle with the backup.
 
-I tried `D_Shake` from v0.01 in VEGAS Pro 23 Steam Edition and it worked for me. I still need to try v0.03 in VEGAS. This is an unsigned Windows x64 build that renders on the CPU.
+## Testing and compatibility
 
-Use **Source code (zip)** to download the source and `SHA256SUMS.txt` to verify the Win64 ZIP. Diamond is MIT licensed. The included OpenFX headers use the BSD 3-Clause license.
+This unsigned build was tested on an NVIDIA GeForce RTX 5060 Ti in the Diamond OpenFX test host. Validation in VEGAS Pro 23 Steam and Resolve is pending. Use a copy of your project when trying the build. The CPU renderer is available automatically if OpenCL fails. See `GPU.md` for the full list and troubleshooting steps.
+
+Diamond uses the MIT license. The OpenFX headers use the BSD 3-Clause license. Both licenses are included in the Win64 package.

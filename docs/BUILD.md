@@ -1,7 +1,7 @@
 # Build on Windows x64
 
 1. Install Visual Studio 2022 or Visual Studio Build Tools 2022 with the **Desktop development with C++** workload, the MSVC x64 tools, and the Windows SDK.
-2. Clone the repository or extract `Diamond-0.03-source.zip`. Open a terminal at the root of the directory and run the build script.
+2. Clone the repository or extract a source archive. Open a terminal at the root of the directory and run the build script.
 
    ```bat
    .\build.cmd
@@ -22,9 +22,11 @@ To use a local build, follow the [installation guide](INSTALL.md) with the `Diam
 - `src/ImageIO.cpp` converts host image buffers and preserves the alpha convention.
 - `src/Effects.h` defines the renderer interface. The other files in `src/` implement the effects.
 - `src/Parallel.cpp` splits a render into bands of rows that run on the system thread pool.
-- `src/Gpu05.cpp` runs the OpenCL effects and picks the dedicated GPU when a machine has more than one.
+- `src/Gpu05.cpp` loads the OpenCL runtime, selects a GPU and submits ordered rendering passes. The kernels ship inside the plug-in. No OpenCL SDK is required.
 
 ## Check a change
+
+For CPU/GPU image comparisons, see [GPU checks](GPU.md#verification). The hash comparison below is for changes expected to produce identical pixels with the same backend. Set `DIAMOND_GPU=off` in the test process to compare the CPU paths alone.
 
 `tests/Harness.cpp` is a small OpenFX host. It renders every effect on synthetic frames without a video editor and prints a hash of the output and the render time for each case. It fails when a render returns an error or when the plug-in calls the host from a thread other than the render thread.
 

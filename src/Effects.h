@@ -6,10 +6,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <vector>
 
 #if defined(_M_X64) || defined(__x86_64__)
-#include <cstring>
 #include <xmmintrin.h>
 #endif
 
@@ -30,21 +30,34 @@ public:
     explicit Image(Rect area) : bounds(area), stride_(width(area)),
         pixels_(static_cast<std::size_t>(stride_) * height(area)) {}
 
+    // An OpenFX input stays valid through render. Read tightly packed,
+    // premultiplied RGBA floats in place, even if the pointer is unaligned.
+    static Image borrow(Rect area, const void* packed) {
+        Image view;
+        view.bounds = area;
+        view.stride_ = width(area);
+        view.borrowed_ = static_cast<const std::byte*>(packed);
+        return view;
+    }
+    bool borrowed() const { return borrowed_ != nullptr; }
+    const std::byte* bytes() const {
+        return borrowed_ ? borrowed_ : reinterpret_cast<const std::byte*>(pixels_.data());
+    }
+
     Pixel& pixel(int x, int y) { return pixels_[index(x, y)]; }
     Pixel* data() { return pixels_.data(); }
-    const Pixel* data() const { return pixels_.data(); }
 
     Pixel read(int x, int y) const
     {
         if (x < bounds.x1 || x >= bounds.x2 || y < bounds.y1 || y >= bounds.y2) {
             return {};
         }
-        return pixels_[index(x, y)];
+        return load(index(x, y));
     }
 
     Pixel sample(double x, double y, Edge edge = Edge::Transparent) const
     {
-        if (pixels_.empty()) {
+        if (!borrowed_ && pixels_.empty()) {
             return {};
         }
         x = extend(x, bounds.x1, bounds.x2, edge);
@@ -61,8 +74,7 @@ public:
         if (left >= bounds.x1 && left < bounds.x2 - 1
             && bottom >= bounds.y1 && bottom < bounds.y2 - 1) {
             const auto i = index(left, bottom);
-            return bilinear(pixels_[i], pixels_[i + 1], pixels_[i + stride_],
-                            pixels_[i + stride_ + 1], u, v);
+            return bilinear(load(i), load(i + 1), load(i + stride_), load(i + stride_ + 1), u, v);
         }
         return bilinear(read(left, bottom), read(left + 1, bottom),
                         read(left, bottom + 1), read(left + 1, bottom + 1), u, v);
@@ -71,6 +83,13 @@ public:
 private:
     int stride_ = 0;
     std::vector<Pixel> pixels_;
+    const std::byte* borrowed_ = nullptr;
+
+    Pixel load(std::size_t i) const {
+        Pixel result;
+        std::memcpy(&result, bytes() + i * sizeof(Pixel), sizeof(Pixel));
+        return result;
+    }
 
     std::size_t index(int x, int y) const
     {
@@ -230,6 +249,7 @@ void renderGlow(const Context&, const GlowSettings&);
 void renderBlurMoCurves(const Context&, const BlurSettings&);
 void renderDigitalDamage(const Context&, const DamageSettings&);
 void renderRays(const Context&, const RaysSettings&);
+bool renderRaysGpu(const Context&, const RaysSettings&, double dx = 0, double dy = 0, bool screen = false);
 void renderUltraZap(const Context&, const ZapSettings&);
 void renderPixelSort(const Context&, const PixelSortSettings&);
 void renderRackDefocus(const Context&, const DefocusSettings&);

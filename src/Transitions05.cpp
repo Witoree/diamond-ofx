@@ -1,4 +1,5 @@
 #include "Transitions05.h"
+#include "Gpu05.h"
 
 #include <array>
 #include <cstdint>
@@ -162,6 +163,64 @@ struct ShakeTap {
     float weight;
 };
 
+// Use the same shutter times and transforms as the CPU renderer. Keep each
+// source's bounds separate from the logical frame, including in a tiled render.
+struct MotionParams {
+    Rect frame, incoming;
+    float cx, cy, axisX, axisY;
+    int count, pan;
+    struct Tap { float a, b, c, d, e, f; } taps[maxSamples];
+};
+static_assert(sizeof(MotionParams) == 56 + maxSamples * 24);
+
+constexpr char kMotion[] = R"CLC(
+typedef struct { float a,b,c,d,e,f; } Tap;
+typedef struct {
+    int x1,y1,x2,y2, tx1,ty1,tx2,ty2;
+    float cx,cy,axisX,axisY;
+    int count,pan;
+    Tap taps[32];
+} Params;
+float4 within(__global const float4* src, GpuImageInfo image, __global const Params* p, float2 uv) {
+    uv = clamp(uv, (float2)(p->x1,p->y1), (float2)(p->x2-1,p->y2-1));
+    return diamond_sample(src, image, uv.x, uv.y, 2);
+}
+__kernel void motion(__global const float4* from, __global float4* output, GpuImageInfo image,
+                     __global const Params* p, __global const float4* to) {
+    GpuImageInfo other = image;
+    other.srcX = p->tx1; other.srcY = p->ty1;
+    other.srcWidth = p->tx2 - p->tx1; other.srcHeight = p->ty2 - p->ty1;
+    const float2 xy = (float2)(image.outX+(int)get_global_id(0), image.outY+(int)get_global_id(1));
+    const float2 center = (float2)(p->cx, p->cy);
+    const float2 delta = xy - center;
+    const float projection = 0.5f + dot(delta, (float2)(p->axisX, p->axisY));
+    float4 sum = 0;
+    for (int i = 0; i < p->count; ++i) {
+        const Tap tap = p->taps[i];
+        float2 a,b;
+        float incoming;
+        if (p->pan) {
+            incoming = smoothstep(0.0f, 1.0f, (tap.a-projection)*tap.b);
+            a = xy + (float2)(tap.c,tap.d);
+            b = xy + (float2)(tap.e,tap.f);
+        } else {
+            incoming = tap.f;
+            a = b = center + tap.a * delta + (float2)(tap.b,tap.c)*delta.yx - (float2)(tap.d,tap.e);
+        }
+        float4 first = incoming < 1 ? within(from,image,p,a) : (float4)(0);
+        float4 second = incoming > 0 ? within(to,other,p,b) : (float4)(0);
+        sum += (first*(1.0f-incoming) + second*incoming) * (1.0f/p->count);
+    }
+    output[get_global_id(1)*image.outWidth+get_global_id(0)] = sum;
+}
+)CLC";
+
+bool motionGpu(const Context& context, const Image& to, const MotionParams& p)
+{
+    const auto pixels = static_cast<std::size_t>(width(to.bounds)) * height(to.bounds);
+    return pixels && runGpu05(context, kMotion, "motion", &p, sizeof(p), to.bytes(), pixels * sizeof(Pixel));
+}
+
 ShakeTap shakeTap(double time, float mix, float weight, const Geometry& bounds, double amount, double tilt,
                   double frequency, const std::array<double, 6>& phases)
 {
@@ -223,6 +282,15 @@ void dissolveShake(const Context& context, const Image& to, double progress, dou
         taps[static_cast<std::size_t>(i)] = shakeTap(subtime, static_cast<float>(eased(subtime, easing)),
             weight, bounds, amount, tilt, frequency, phases);
     }
+    if (gpuWorthwhile(context, count <= 2 ? 1048576 : 65536)) {
+        MotionParams p{bounds.frame, to.bounds, float(bounds.center.x), float(bounds.center.y), 0, 0, count, 0, {}};
+        for (int i = 0; i < count; ++i) {
+            const auto& t = taps[i];
+            p.taps[i] = {float(t.cosine), float(t.sine / bounds.aspect), float(-t.sine * bounds.aspect),
+                         float(t.shift.x), float(t.shift.y), t.mix};
+        }
+        if (motionGpu(context, to, p) || context.cancelled()) return;
+    }
 
     draw(context, context.output, [&](int x, int y) {
         const double dx = x - bounds.center.x;
@@ -269,6 +337,16 @@ void swishPan(const Context& context, const Image& to, double progress, double e
         const double seamWidth = std::max(1.0e-8, std::min({feather, seam, 1.0 - seam}));
         taps[static_cast<std::size_t>(i)] = {seam + seamWidth, 0.5 / seamWidth, {-movement.x * seam, -movement.y * seam},
             {movement.x * (1.0 - seam), movement.y * (1.0 - seam)}};
+    }
+    if (gpuWorthwhile(context, count <= 2 ? 1048576 : 65536)) {
+        MotionParams p{bounds.frame, to.bounds, float(bounds.center.x), float(bounds.center.y),
+                       float(axis.x), float(axis.y), count, 1, {}};
+        for (int i = 0; i < count; ++i) {
+            const auto& t = taps[i];
+            p.taps[i] = {float(t.blendEdge), float(t.inverseFeather), float(t.fromOffset.x),
+                         float(t.fromOffset.y), float(t.toOffset.x), float(t.toOffset.y)};
+        }
+        if (motionGpu(context, to, p) || context.cancelled()) return;
     }
 
     draw(context, context.output, [&](int x, int y) {

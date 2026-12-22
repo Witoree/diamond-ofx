@@ -192,9 +192,6 @@ public:
           width_(static_cast<std::size_t>(std::max(0, bounds.x2 - bounds.x1))),
           pixels_(width_ * static_cast<std::size_t>(std::max(0, bounds.y2 - bounds.y1))) {}
 
-    const float* data() const { return pixels_.data(); }
-    std::size_t byteCount() const { return pixels_.size() * sizeof(float); }
-
     bool fill(const Context& context, double threshold, double softness) {
         const float cutoff = static_cast<float>(threshold);
         const float knee = static_cast<float>(softness);
@@ -275,6 +272,9 @@ struct RayGpuStep {
 struct RayGpuSettings {
     int maskX, maskY, maskWidth, maskHeight, count, lightOnly;
     float lightX, lightY, tintR, tintG, tintB;
+    Rect frame;
+    float dx, dy, threshold, softness;
+    int screen;
     std::array<RayGpuStep, kMaxRaySamples> steps;
 };
 
@@ -283,6 +283,9 @@ typedef struct { float offset,weight; } RayStep;
 typedef struct {
     int maskX,maskY,maskWidth,maskHeight,count,lightOnly;
     float lightX,lightY,tintR,tintG,tintB;
+    int x1,y1,x2,y2;
+    float dx,dy,threshold,softness;
+    int screen;
     RayStep steps[96];
 } Settings;
 
@@ -313,9 +316,36 @@ float sample_highlight(__global const float* highlights, __global const Settings
         + (read_highlight(highlights,s,x0,y0+1)*(1.0f-u) + read_highlight(highlights,s,x0+1,y0+1)*u)*v;
 }
 
+float brightness(float4 pixel) {
+    return dot(pixel.xyz,(float3)(0.2126f,0.7152f,0.0722f));
+}
+float edge_point(__global const float4* source, GpuImageInfo image, __global const Settings* s, float x, float y) {
+    return brightness(diamond_sample(source,image,clamp(x,(float)s->x1,(float)(s->x2-1)),
+                                    clamp(y,(float)s->y1,(float)(s->y2-1)),2));
+}
+__kernel void ray_mask(__global const float4* source, __global float4* output, GpuImageInfo image,
+                       __global const Settings* s, __global const uint* unused,
+                       __global float* highlights, int step) {
+    int x = s->maskX+(int)get_global_id(0), y = s->maskY+(int)get_global_id(1);
+    float value;
+    if (s->dy > 0) {
+        float l = edge_point(source,image,s,x-s->dx,y), r = edge_point(source,image,s,x+s->dx,y);
+        float b = edge_point(source,image,s,x,y-s->dy), t = edge_point(source,image,s,x,y+s->dy);
+        float bl = edge_point(source,image,s,x-s->dx,y-s->dy), br = edge_point(source,image,s,x+s->dx,y-s->dy);
+        float tl = edge_point(source,image,s,x-s->dx,y+s->dy), tr = edge_point(source,image,s,x+s->dx,y+s->dy);
+        value = 0.25f*hypot(2.0f*(r-l)+br+tr-bl-tl, 2.0f*(t-b)+tl+tr-bl-br);
+    } else {
+        value = brightness(diamond_read(source,image,x,y));
+    }
+    float excess = fmax(0.0f,value-s->threshold);
+    float rolloff = s->softness > 0.0f ? smoothstep(0.0f,s->softness,excess) : 1.0f;
+    highlights[get_global_id(1)*s->maskWidth+get_global_id(0)] =
+        excess*rolloff/fmax(0.15f,1.0f-s->threshold);
+}
+
 __kernel void diamond_rays(__global const float4* source, __global float4* output,
                            GpuImageInfo image, __global const Settings* s,
-                           __global const float* highlights) {
+                           __global const uint* unused, __global const float* highlights, int pass) {
     const int column = (int)get_global_id(0);
     const int row = (int)get_global_id(1);
     const int x = column + image.outX;
@@ -328,30 +358,14 @@ __kernel void diamond_rays(__global const float4* source, __global float4* outpu
         energy += step.weight*sample_highlight(highlights, s, x+towardX*step.offset, y+towardY*step.offset);
     }
     const float4 base = s->lightOnly ? (float4)(0.0f) : diamond_read(source, image, x, y);
-    const float3 light = energy*(float3)(s->tintR,s->tintG,s->tintB);
+    float3 light = energy*(float3)(s->tintR,s->tintG,s->tintB);
     const float coverage = clamp(fmax(fmax(light.x,light.y),light.z),0.0f,1.0f);
+    if (s->screen) light *= fmax((float3)(0),1.0f-base.xyz);
     output[(size_t)row * image.outWidth + column] = (float4)(base.xyz+light,base.w+(1.0f-base.w)*coverage);
 }
 )CLC";
 
-bool renderRaysOnGpu(const Context& context, const RaysSettings& settings, Rect available, Point light,
-                     Color tint, const HighlightMask& highlights, int count,
-                     const std::array<double, kMaxRaySamples>& offsets,
-                     const std::array<float, kMaxRaySamples>& weights) {
-    const std::size_t pixels = static_cast<std::size_t>(width(context.output.bounds))
-        * height(context.output.bounds);
-    if (pixels < 256 * 256 || pixels * count < 4'000'000 || !highlights.byteCount()) {
-        return false;
-    }
-    RayGpuSettings gpu{available.x1, available.y1, width(available), height(available), count,
-        settings.raysOnly ? 1 : 0, static_cast<float>(light.x), static_cast<float>(light.y),
-        tint.r, tint.g, tint.b, {}};
-    for (int i = 0; i < count; ++i) {
-        gpu.steps[i] = {static_cast<float>(offsets[i]), weights[i]};
-    }
-    return runGpu05(context, kRaysGpuCode, "diamond_rays", &gpu, sizeof(gpu),
-                    highlights.data(), highlights.byteCount());
-}
+static_assert(sizeof(RayGpuSettings) == 80 + 8*kMaxRaySamples);
 
 }  // namespace
 
@@ -381,21 +395,23 @@ void renderLensFlare(const Context& context, const LensFlareSettings& settings) 
     });
 }
 
-void renderRays(const Context& context, const RaysSettings& settings) {
-    if (settings.length <= 0.0 || settings.brightness <= 0.0) {
-        renderLight(context, settings.raysOnly, {}, [](int, int) { return Color{}; });
-        return;
-    }
-
+namespace {
+Rect rayBounds(const Context& context) {
     const Rect source = context.source.bounds;
     const Rect frame = context.frame;
-    const Rect available{std::max(source.x1, frame.x1), std::max(source.y1, frame.y1),
-                         std::min(source.x2, frame.x2), std::min(source.y2, frame.y2)};
-    HighlightMask highlights(available);
-    if (!highlights.fill(context, settings.threshold, settings.softness)) {
-        return;
-    }
+    return {std::max(source.x1, frame.x1), std::max(source.y1, frame.y1),
+            std::min(source.x2, frame.x2), std::min(source.y2, frame.y2)};
+}
 
+struct RayPlan {
+    int samples;
+    std::array<double, kMaxRaySamples> offsets;
+    std::array<float, kMaxRaySamples> weights;
+    Point light;
+    Color tint;
+};
+
+RayPlan rayPlan(const Context& context, const RaysSettings& settings) {
     const int samples = std::clamp(settings.samples, 8, kMaxRaySamples);
     const double extent = 1.0 - std::exp(-settings.length);
     std::array<double, kMaxRaySamples> offsets{};
@@ -411,19 +427,44 @@ void renderRays(const Context& context, const RaysSettings& settings) {
         weights[index] /= totalWeight;
     }
 
-    const Point light = framePoint(frame, settings.centerX, settings.centerY);
+    const Point light = framePoint(context.frame, settings.centerX, settings.centerY);
     const double intensity = settings.brightness * std::min(settings.length * 4.0, 1.0);
     const Color tint = gainAndTint(intensity, settings.red, settings.green, settings.blue);
-    if (renderRaysOnGpu(context, settings, available, light, tint, highlights, samples, offsets, weights)) {
+    return {samples, offsets, weights, light, tint};
+}
+} // namespace
+
+bool renderRaysGpu(const Context& context, const RaysSettings& settings, double dx, double dy, bool screen) {
+    const auto available = rayBounds(context);
+    const auto pixels = static_cast<std::size_t>(width(available)) * height(available);
+    if (!pixels || !gpuWorthwhile(context)) return false;
+    const auto [count, offsets, weights, light, tint] = rayPlan(context, settings);
+    RayGpuSettings gpu{available.x1, available.y1, width(available), height(available), count,
+        settings.raysOnly, float(light.x), float(light.y), tint.r, tint.g, tint.b, context.frame,
+        float(dx), float(dy), float(settings.threshold), float(settings.softness), screen, {}};
+    for (int i = 0; i < count; ++i) gpu.steps[i] = {float(offsets[i]), weights[i]};
+    const GpuPass passes[] = {{"ray_mask", gpu.maskWidth, gpu.maskHeight},
+        {"diamond_rays", width(context.output.bounds), height(context.output.bounds)}};
+    return runGpuPasses(context, kRaysGpuCode, passes, std::size(passes),
+                        pixels*sizeof(float), &gpu, sizeof(gpu));
+}
+
+void renderRays(const Context& context, const RaysSettings& settings) {
+    if (settings.length <= 0.0 || settings.brightness <= 0.0) {
+        renderLight(context, settings.raysOnly, {}, [](int, int) { return Color{}; });
         return;
     }
-    renderLight(context, settings.raysOnly, tint, [&](int x, int y) {
-        const double towardX = light.x - x;
-        const double towardY = light.y - y;
+    if (renderRaysGpu(context, settings) || context.cancelled()) return;
+    HighlightMask highlights(rayBounds(context));
+    if (!highlights.fill(context, settings.threshold, settings.softness)) return;
+    const auto plan = rayPlan(context, settings);
+    renderLight(context, settings.raysOnly, plan.tint, [&](int x, int y) {
+        const double towardX = plan.light.x - x;
+        const double towardY = plan.light.y - y;
         float energy = 0.0f;
-        for (int index = 0; index < samples; ++index) {
-            const double offset = offsets[index];
-            energy += weights[index]
+        for (int index = 0; index < plan.samples; ++index) {
+            const double offset = plan.offsets[index];
+            energy += plan.weights[index]
                 * highlights.sample(x + towardX * offset, y + towardY * offset);
         }
         return Color{energy, energy, energy};

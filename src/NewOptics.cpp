@@ -1,6 +1,7 @@
 #include "NewOptics.h"
 
 #include "Effects.h"
+#include "GlareGpu.h"
 
 #include <array>
 #include <cmath>
@@ -66,6 +67,7 @@ public:
 
     int width() const { return width_; }
     int height() const { return height_; }
+    const std::vector<float>& values() const { return values_; }
 
     float& at(int x, int y) { return values_[index(x, y)]; }
     float at(int x, int y) const { return values_[index(x, y)]; }
@@ -314,6 +316,30 @@ void renderGlare(const Context& context, const GlareSettings& settings) {
         greenRing[index] = {x * 0.72, y * 0.72};
         blueRing[index] = {x * (0.72 - dispersion), y * (0.72 - dispersion)};
     }
+    const Color tint = gain(settings.intensity, settings.red, settings.green, settings.blue);
+    if (gpuWorthwhile(context)) {
+        const int w = highlights.width(), h = highlights.height();
+        GlareParams params{input.frame.x1, input.frame.y1, input.step, w, h,
+                           settings.glareOnly, settings.blend == 1, tint.r, tint.g, tint.b, {}};
+        const auto split = [](RingPoint offset) {
+            const auto x = std::floor(offset.x), y = std::floor(offset.y);
+            return GlareParams::Offset{int(x), int(y), float(offset.x-x), float(offset.y-y)};
+        };
+        for (int i = 0; i < kRingSamples; ++i) {
+            params.rings[i][0] = split(redRing[i]);
+            params.rings[i][1] = split(greenRing[i]);
+            params.rings[i][2] = split(blueRing[i]);
+        }
+        std::vector<float> fields;
+        fields.reserve(2*halo.values().size());
+        fields.insert(fields.end(), halo.values().begin(), halo.values().end());
+        fields.insert(fields.end(), rays.values().begin(), rays.values().end());
+        const GpuPass passes[] = {{"rings", w, h},
+            {"glare", width(context.output.bounds), height(context.output.bounds)}};
+        if (runGpuPasses(context, kGlareCode, passes, std::size(passes), halo.values().size()*sizeof(Pixel),
+                         &params, sizeof(params), fields.data(), fields.size()*sizeof(float))
+            || context.cancelled()) return;
+    }
     Field red(highlights.width(), highlights.height());
     Field green(highlights.width(), highlights.height());
     Field blue(highlights.width(), highlights.height());
@@ -337,7 +363,6 @@ void renderGlare(const Context& context, const GlareSettings& settings) {
     if (context.cancelled()) {
         return;
     }
-    const Color tint = gain(settings.intensity, settings.red, settings.green, settings.blue);
     renderLight(context, settings.glareOnly, tint, settings.blend, [&](int x, int y) {
         const double gx = input.x(x);
         const double gy = input.y(y);

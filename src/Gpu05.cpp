@@ -6,7 +6,9 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -44,8 +46,8 @@ using ClBuildCallback = void(CALLBACK*)(ClProgram, void*);
 
 constexpr ClInt kClSuccess = 0;
 constexpr ClUint kClTrue = 1;
+constexpr ClFlags kClReadWrite = 1ULL;
 constexpr ClFlags kClDeviceGpu = 1ULL << 2;
-constexpr ClFlags kClWriteOnly = 1ULL << 1;
 constexpr ClFlags kClReadOnly = 1ULL << 2;
 constexpr ClFlags kClCopyHostPtr = 1ULL << 5;
 constexpr ClProp kClContextPlatform = 0x1084;
@@ -53,6 +55,20 @@ constexpr ClUint kClDeviceGlobalMemSize = 0x101F;
 constexpr ClUint kClDeviceAvailable = 0x1027;
 constexpr ClUint kClDeviceCompilerAvailable = 0x1028;
 constexpr ClUint kClDeviceHostUnifiedMemory = 0x1035;
+constexpr ClUint kClBuildLog = 0x1183;
+std::atomic<unsigned long long> completedJobs{0};
+
+enum class Mode { Auto, Off, Force };
+
+Mode gpuMode() {
+    char value[16]{};
+    const auto n = GetEnvironmentVariableA("DIAMOND_GPU", value, sizeof(value));
+    if (n && n < sizeof(value)) {
+        if (_stricmp(value, "off") == 0) return Mode::Off;
+        if (_stricmp(value, "force") == 0) return Mode::Force;
+    }
+    return Mode::Auto;
+}
 
 struct OpenCl {
     ClInt (WINAPI* getPlatforms)(ClUint, ClPlatform*, ClUint*) = nullptr;
@@ -65,6 +81,7 @@ struct OpenCl {
     ClInt (WINAPI* releaseQueue)(ClQueue) = nullptr;
     ClProgram (WINAPI* createProgram)(ClContext, ClUint, const char**, const std::size_t*, ClInt*) = nullptr;
     ClInt (WINAPI* buildProgram)(ClProgram, ClUint, const ClDevice*, const char*, ClBuildCallback, void*) = nullptr;
+    ClInt (WINAPI* buildInfo)(ClProgram, ClDevice, ClUint, std::size_t, void*, std::size_t*) = nullptr;
     ClInt (WINAPI* releaseProgram)(ClProgram) = nullptr;
     ClKernel (WINAPI* createKernel)(ClProgram, const char*, ClInt*) = nullptr;
     ClInt (WINAPI* releaseKernel)(ClKernel) = nullptr;
@@ -95,6 +112,7 @@ struct OpenCl {
             && bind(library, "clReleaseCommandQueue", releaseQueue)
             && bind(library, "clCreateProgramWithSource", createProgram)
             && bind(library, "clBuildProgram", buildProgram)
+            && bind(library, "clGetProgramBuildInfo", buildInfo)
             && bind(library, "clReleaseProgram", releaseProgram)
             && bind(library, "clCreateKernel", createKernel)
             && bind(library, "clReleaseKernel", releaseKernel)
@@ -281,14 +299,20 @@ public:
             && cl_.buildProgram(created, 1, &device_, "-cl-std=CL1.2", nullptr, nullptr) == kClSuccess) {
             entry->second = created;
         } else if (created) {
+            char message[8192]{};
+            if (cl_.buildInfo(created, device_, kClBuildLog, sizeof(message) - 1, message, nullptr) == kClSuccess) {
+                OutputDebugStringA(message);
+                if (gpuMode() == Mode::Force) std::fputs(message, stderr);
+            }
             cl_.releaseProgram(created);
         }
         return entry->second;
     }
 
-    bool dispatch(const Context& context, const char* source, const char* kernelName,
+    bool dispatch(const Context& context, const char* source, const GpuPass* passes,
+                  std::size_t count, std::size_t scratchBytes,
                   const void* params, std::size_t paramBytes, const void* extra, std::size_t extraBytes) {
-        if (!context_ || context.cancelled()) {
+        if (!context_ || !passes || !count || context.cancelled()) {
             return false;
         }
         const Rect src = context.source.bounds;
@@ -306,10 +330,11 @@ public:
         }
 
         ReleaseHandle queue(cl_.createQueue(context_, device_, 0, nullptr), cl_.releaseQueue);
-        ReleaseHandle kernel(cl_.createKernel(compiled, kernelName, nullptr), cl_.releaseKernel);
-        ReleaseHandle input(makeReadBuffer(inputBytes, context.source.data()), cl_.releaseBuffer);
-        ReleaseHandle output(cl_.createBuffer(context_, kClWriteOnly, outputBytes, nullptr, nullptr),
+        ReleaseHandle input(makeReadBuffer(inputBytes, context.source.bytes()), cl_.releaseBuffer);
+        ReleaseHandle output(cl_.createBuffer(context_, kClReadWrite, outputBytes, nullptr, nullptr),
                              cl_.releaseBuffer);
+        ReleaseHandle workspace(scratchBytes ? cl_.createBuffer(context_, kClReadWrite, scratchBytes,
+                                nullptr, nullptr) : nullptr, cl_.releaseBuffer);
         ReleaseHandle param(makeReadBuffer(paramBytes, params), cl_.releaseBuffer);
         constexpr ClUint dummy = 0;
         ReleaseHandle aux(extra && extraBytes ? makeReadBuffer(extraBytes, extra)
@@ -318,35 +343,42 @@ public:
         const ClMemory outputArg = output.get();
         const ClMemory paramArg = param.get();
         const ClMemory extraArg = aux.get();
-        if (!queue.get() || !kernel.get() || !inputArg || !outputArg || !paramArg || !extraArg
-            || cl_.setArg(kernel.get(), 0, sizeof(inputArg), &inputArg) != kClSuccess
-            || cl_.setArg(kernel.get(), 1, sizeof(outputArg), &outputArg) != kClSuccess
-            || cl_.setArg(kernel.get(), 2, sizeof(dimensions), &dimensions) != kClSuccess
-            || cl_.setArg(kernel.get(), 3, sizeof(paramArg), &paramArg) != kClSuccess
-            || cl_.setArg(kernel.get(), 4, sizeof(extraArg), &extraArg) != kClSuccess
-            || context.cancelled()) {
+        const ClMemory scratch = workspace.get();
+        if (!queue.get() || !inputArg || !outputArg || !paramArg || !extraArg || (scratchBytes && !scratch)) {
             return false;
         }
-        // Keep at most one strip in flight so a cancelled host render can stop
-        // between dispatches rather than waiting for the whole frame's kernel.
-        constexpr std::size_t maxPixelsPerDispatch = 1u << 20;
-        const auto columns = static_cast<std::size_t>(dimensions.outWidth);
-        const auto rows = static_cast<std::size_t>(dimensions.outHeight);
-        const auto band = std::max<std::size_t>(1, maxPixelsPerDispatch / columns);
-        for (std::size_t row = 0; row < rows; row += band) {
-            const std::size_t origin[]{0, row};
-            const std::size_t size[]{columns, std::min(band, rows - row)};
-            if (context.cancelled()
-                || cl_.enqueue(queue.get(), kernel.get(), 2, origin, size, nullptr,
-                               0, nullptr, nullptr) != kClSuccess) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& pass = passes[i];
+            if (pass.columns <= 0 || pass.rows <= 0 || context.cancelled()) return false;
+            ReleaseHandle kernel(cl_.createKernel(compiled, pass.kernel, nullptr), cl_.releaseKernel);
+            if (!kernel.get()
+                || cl_.setArg(kernel.get(), 0, sizeof(inputArg), &inputArg) != kClSuccess
+                || cl_.setArg(kernel.get(), 1, sizeof(outputArg), &outputArg) != kClSuccess
+                || cl_.setArg(kernel.get(), 2, sizeof(dimensions), &dimensions) != kClSuccess
+                || cl_.setArg(kernel.get(), 3, sizeof(paramArg), &paramArg) != kClSuccess
+                || cl_.setArg(kernel.get(), 4, sizeof(extraArg), &extraArg) != kClSuccess
+                || (scratch && (cl_.setArg(kernel.get(), 5, sizeof(scratch), &scratch) != kClSuccess
+                              || cl_.setArg(kernel.get(), 6, sizeof(pass.step), &pass.step) != kClSuccess))) {
                 return false;
             }
-            if (row + band < rows && cl_.finish(queue.get()) != kClSuccess) {
-                return false;
+            const auto columns = static_cast<std::size_t>(pass.columns);
+            const auto rows = static_cast<std::size_t>(pass.rows);
+            const auto band = std::max<std::size_t>(1, (1u << 20) / columns);
+            for (std::size_t row = 0; row < rows; row += band) {
+                const std::size_t origin[]{0, row};
+                const std::size_t size[]{columns, std::min(band, rows - row)};
+                if (context.cancelled() || cl_.enqueue(queue.get(), kernel.get(), 2, origin, size,
+                        nullptr, 0, nullptr, nullptr) != kClSuccess) return false;
+                if (row + band < rows && cl_.finish(queue.get()) != kClSuccess) return false;
             }
         }
-        return cl_.readBuffer(queue.get(), outputArg, kClTrue, 0, outputBytes, context.output.data(),
-                              0, nullptr, nullptr) == kClSuccess;
+        if (context.cancelled()) return false;
+        if (cl_.readBuffer(queue.get(), outputArg, kClTrue, 0, outputBytes, context.output.data(),
+                           0, nullptr, nullptr) == kClSuccess) return true;
+        // Restore the initial transparent destination before additive CPU
+        // renderers retry a failed or partial device read.
+        std::fill_n(context.output.data(), outputBytes / sizeof(Pixel), Pixel{});
+        return false;
     }
 
 private:
@@ -390,10 +422,31 @@ std::shared_ptr<Runtime> acquireRuntime() {
 
 } // namespace
 
+extern "C" __declspec(dllexport) unsigned long long DiamondGpuJobCount() {
+    return completedJobs.load(std::memory_order_relaxed);
+}
+
+bool gpuWorthwhile(Rect window, std::size_t minimumPixels) {
+    const auto mode = gpuMode();
+    const auto pixels = static_cast<std::size_t>(width(window)) * height(window);
+    return mode != Mode::Off && pixels && (mode == Mode::Force || pixels >= minimumPixels);
+}
+
 bool runGpu05(const Context& context, const char* programSource, const char* kernelName,
               const void* params, std::size_t paramBytes, const void* extra, std::size_t extraBytes) {
+    const GpuPass pass{kernelName, width(context.output.bounds), height(context.output.bounds)};
+    return runGpuPasses(context, programSource, &pass, 1, 0, params, paramBytes, extra, extraBytes);
+}
+
+bool runGpuPasses(const Context& context, const char* programSource, const GpuPass* passes,
+                  std::size_t count, std::size_t scratchBytes, const void* params,
+                  std::size_t paramBytes, const void* extra, std::size_t extraBytes) {
+    if (gpuMode() == Mode::Off || context.cancelled()) return false;
     try {
-        return acquireRuntime()->dispatch(context, programSource, kernelName, params, paramBytes, extra, extraBytes);
+        if (!acquireRuntime()->dispatch(context, programSource, passes, count, scratchBytes,
+                                        params, paramBytes, extra, extraBytes)) return false;
+        completedJobs.fetch_add(1, std::memory_order_relaxed);
+        return true;
     } catch (...) {
         return false;
     }

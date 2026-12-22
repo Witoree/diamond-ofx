@@ -1,4 +1,5 @@
 #include "Shake.h"
+#include "Gpu05.h"
 
 #include "Parallel.h"
 
@@ -317,6 +318,20 @@ void renderShake(
     Cancellation cancellation(abort, abortContext);
     abort = Cancellation::poll;
     abortContext = &cancellation;
+
+    // The existing direct renderer is faster for a single shutter sample.
+    // Require matching bounds so the edge extension uses the logical frame.
+    if (samples >= 4 && source.data && source.bounds.x1 == frame.x1 && source.bounds.x2 == frame.x2
+        && source.bounds.y1 == frame.y1 && source.bounds.y2 == frame.y2 && fx::gpuWorthwhile(window, 131072)) {
+        std::array<fx::ExposureGpuSample, kMaxSamples> steps{};
+        for (int i = 0; i < samples; ++i) {
+            const auto& t = transforms[i];
+            steps[i] = {float(t.xx), float(t.xy), float(t.xOffset), float(t.yx), float(t.yy),
+                        float(t.yOffset), 1.0f / samples};
+        }
+        if (fx::tryShakeGpu(source, destination, frame, window, depth, components, straightAlpha,
+                            steps.data(), samples, settings.edge, abort, abortContext) || abort(abortContext)) return;
+    }
 
     switch (depth) {
         case Depth::Byte:
